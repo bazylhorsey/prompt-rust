@@ -94,8 +94,11 @@ fn read_line_parsed<R: BufRead + ?Sized, T: FromStr>(
     if reader.read_line(&mut line).map_err(InputError::Io)? == 0 {
         return Err(InputError::Eof);
     }
-    let line = line.strip_suffix('\n').unwrap_or(&line);
-    let line = line.strip_suffix('\r').unwrap_or(line);
+    // Same rule as `BufRead::lines`: a `\r` is only a line ending when a `\n` follows it.
+    let line = match line.strip_suffix('\n') {
+        Some(rest) => rest.strip_suffix('\r').unwrap_or(rest),
+        None => &line,
+    };
     line.parse()
         .or_else(|err| match line.trim() {
             trimmed if trimmed.len() < line.len() => trimmed.parse(),
@@ -381,5 +384,34 @@ mod tests {
         let mut reader = ErrorReader;
         let res: Result<String, _> = read(&mut reader);
         assert!(matches!(res, Err(InputError::Io(_))));
+    }
+
+    /// Line endings are removed exactly as `BufRead::lines` removes them
+    #[test]
+    fn test_line_endings_match_bufread_lines() {
+        let inputs = [
+            "abc\n",
+            "abc\r\n",
+            "abc",
+            "abc\r",
+            "abc\r\r\n",
+            "a\rb\n",
+            "\n",
+            "\r\n",
+            "\r",
+        ];
+        for input in inputs {
+            let expected = Cursor::new(input).lines().next().unwrap().unwrap();
+            let got: String = read(&mut Cursor::new(input)).unwrap();
+            assert_eq!(got, expected, "input {input:?}");
+        }
+    }
+
+    /// A `\r` with no `\n` after it is part of the line, not a line ending
+    #[test]
+    fn test_lone_carriage_return_is_kept() {
+        assert_eq!(read::<String>(&mut Cursor::new("abc\r")).unwrap(), "abc\r");
+        // A number still parses, because the retry trims the `\r` as whitespace.
+        assert_eq!(read::<i32>(&mut Cursor::new("42\r")).unwrap(), 42);
     }
 }
