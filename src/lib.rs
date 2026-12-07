@@ -36,6 +36,51 @@ impl<E: fmt::Display + fmt::Debug> Error for InputError<E> {
     }
 }
 
+/// Lets `?` turn an [`InputError`] into an [`io::Error`] in functions that return
+/// [`io::Result`].
+///
+/// - [`InputError::Io`] becomes the error it holds, unchanged.
+/// - [`InputError::Parse`] becomes an error of kind [`io::ErrorKind::InvalidData`] that
+///   holds the parse error, which [`io::Error::get_ref`] gives back.
+/// - [`InputError::Eof`] becomes an error of kind [`io::ErrorKind::UnexpectedEof`].
+///
+/// A line that is not valid UTF-8 already fails with `InvalidData`, so after the
+/// conversion it has the same kind as a line that did not parse. Match on the
+/// [`InputError`] before converting when the two need different handling.
+///
+/// # Examples
+///
+/// ```
+/// use prompt_rust::read_input_from;
+/// use std::io::{self, sink, Cursor};
+///
+/// fn first_number(text: &str) -> io::Result<u32> {
+///     let number: u32 = read_input_from(&mut Cursor::new(text), &mut sink(), None)?;
+///     Ok(number)
+/// }
+///
+/// assert_eq!(first_number("7\n")?, 7);
+///
+/// let not_a_number = first_number("seven\n").unwrap_err();
+/// assert_eq!(not_a_number.kind(), io::ErrorKind::InvalidData);
+///
+/// let no_input = first_number("").unwrap_err();
+/// assert_eq!(no_input.kind(), io::ErrorKind::UnexpectedEof);
+/// # Ok::<(), io::Error>(())
+/// ```
+impl<E> From<InputError<E>> for io::Error
+where
+    E: Into<Box<dyn Error + Send + Sync>>,
+{
+    fn from(err: InputError<E>) -> Self {
+        match err {
+            InputError::Io(err) => err,
+            InputError::Parse(err) => io::Error::new(io::ErrorKind::InvalidData, err),
+            InputError::Eof => io::ErrorKind::UnexpectedEof.into(),
+        }
+    }
+}
+
 /// Writes `prompt` (if any) to `writer`, then reads one line from `reader` and parses it.
 ///
 /// The writer is always flushed before reading. The trailing `\n` or `\r\n` is removed
@@ -397,6 +442,72 @@ mod tests {
         let io = InputError::<std::num::ParseIntError>::Io(IoError::other("boom"));
         assert_eq!(io.to_string(), "I/O error while getting input");
         assert_eq!(io.source().unwrap().to_string(), "boom");
+    }
+
+    /// `?` turns each kind of failure into the matching `io::Error`
+    #[test]
+    fn test_question_mark_into_io_error() {
+        fn read_u32(input: &[u8]) -> io::Result<u32> {
+            let number = read(&mut Cursor::new(input))?;
+            Ok(number)
+        }
+
+        assert_eq!(read_u32(b"42\n").unwrap(), 42);
+
+        let parse = read_u32(b"x\n").unwrap_err();
+        assert_eq!(parse.kind(), ErrorKind::InvalidData);
+        assert_eq!(parse.to_string(), "invalid digit found in string");
+        assert!(parse
+            .get_ref()
+            .is_some_and(|inner| inner.is::<std::num::ParseIntError>()));
+
+        let eof = read_u32(b"").unwrap_err();
+        assert_eq!(eof.kind(), ErrorKind::UnexpectedEof);
+        assert!(eof.get_ref().is_none());
+
+        // Invalid UTF-8 has the same kind, but it comes from the reader and holds no parse error.
+        let utf8 = read_u32(b"\xff\n").unwrap_err();
+        assert_eq!(utf8.kind(), ErrorKind::InvalidData);
+        assert!(!utf8
+            .get_ref()
+            .is_some_and(|inner| inner.is::<std::num::ParseIntError>()));
+    }
+
+    /// The `Io` variant converts to the very error it holds
+    #[test]
+    fn test_io_variant_converts_unchanged() {
+        let original = IoError::new(ErrorKind::BrokenPipe, "boom");
+        let converted = IoError::from(InputError::<std::num::ParseIntError>::Io(original));
+        assert_eq!(converted.kind(), ErrorKind::BrokenPipe);
+        assert_eq!(converted.to_string(), "boom");
+    }
+
+    /// A parse error that is a plain `String` converts as well
+    #[test]
+    fn test_string_parse_error_converts() {
+        struct Even(u32);
+
+        impl FromStr for Even {
+            type Err = String;
+
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                match s.parse::<u32>() {
+                    Ok(n) if n % 2 == 0 => Ok(Even(n)),
+                    _ => Err(format!("{s:?} is not an even number")),
+                }
+            }
+        }
+
+        fn read_even(input: &str) -> io::Result<Even> {
+            let even = read(&mut Cursor::new(input))?;
+            Ok(even)
+        }
+
+        assert_eq!(read_even("4\n").unwrap().0, 4);
+
+        let odd = read_even("3\n").err().unwrap();
+        assert_eq!(odd.kind(), ErrorKind::InvalidData);
+        assert_eq!(odd.to_string(), "\"3\" is not an even number");
     }
 
     /// Check that a custom `Read` implementation that returns an error triggers `InputError::Io`.
