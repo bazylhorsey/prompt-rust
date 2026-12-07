@@ -1,3 +1,5 @@
+#![doc = include_str!("../README.md")]
+
 use std::error::Error;
 use std::fmt;
 use std::io::{self, BufRead, Write};
@@ -43,6 +45,29 @@ impl<E: fmt::Display + fmt::Debug> Error for InputError<E> {
 /// whitespace, it is trimmed with [`str::trim`] and parsed once more, so `" 42 "` reads
 /// as `42` while a `String` keeps its spaces. If the second attempt fails as well, its
 /// error is the one returned.
+///
+/// # Errors
+///
+/// - [`InputError::Io`] if writing the prompt, flushing `writer` or reading from `reader`
+///   fails. A line that is not valid UTF-8 is such a failure, of kind
+///   [`io::ErrorKind::InvalidData`].
+/// - [`InputError::Eof`] if `reader` is already at end of input, so there is no line to read.
+/// - [`InputError::Parse`] if the line does not parse into `T`.
+///
+/// # Examples
+///
+/// ```
+/// use prompt_rust::{read_input_from, InputError};
+/// use std::io::{sink, Cursor};
+///
+/// let mut input = Cursor::new("7\n");
+/// let first: Result<u8, _> = read_input_from(&mut input, &mut sink(), None);
+/// assert_eq!(first.unwrap(), 7);
+///
+/// // Nothing is left, so the next read reports the end of input.
+/// let second: Result<u8, _> = read_input_from(&mut input, &mut sink(), None);
+/// assert!(matches!(second, Err(InputError::Eof)));
+/// ```
 pub fn read_input_from<R, W, T>(
     reader: &mut R,
     writer: &mut W,
@@ -60,6 +85,15 @@ where
 /// Reads one line from stdin and parses it, without a prompt.
 ///
 /// Stdout is flushed first, so text from `print!` shows up before the read.
+/// The line is handled as described for [`read_input_from`].
+///
+/// # Errors
+///
+/// - [`InputError::Io`] if flushing stdout or reading stdin fails.
+/// - [`InputError::Eof`] if stdin is at end of input.
+/// - [`InputError::Parse`] if the line does not parse into `T`.
+///
+/// # Examples
 ///
 /// ```no_run
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
