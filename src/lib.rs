@@ -1,3 +1,5 @@
+#![doc = include_str!("../README.md")]
+
 use std::error::Error;
 use std::fmt;
 use std::io::{self, BufRead, Write};
@@ -36,9 +38,36 @@ impl<E: fmt::Display + fmt::Debug> Error for InputError<E> {
 
 /// Writes `prompt` (if any) to `writer`, then reads one line from `reader` and parses it.
 ///
-/// The writer is always flushed before reading. The trailing `\n` or `\r\n` is removed.
-/// If the line doesn't parse as-is, it is trimmed and parsed once more, so `" 42 "`
-/// reads as `42` while a `String` keeps its spaces.
+/// The writer is always flushed before reading. The trailing `\n` or `\r\n` is removed
+/// the way [`BufRead::lines`] removes it, so a `\r` with no `\n` after it stays in the line.
+///
+/// The line is first parsed as it is. If that fails and the line has leading or trailing
+/// whitespace, it is trimmed with [`str::trim`] and parsed once more, so `" 42 "` reads
+/// as `42` while a `String` keeps its spaces. If the second attempt fails as well, its
+/// error is the one returned.
+///
+/// # Errors
+///
+/// - [`InputError::Io`] if writing the prompt, flushing `writer` or reading from `reader`
+///   fails. A line that is not valid UTF-8 is such a failure, of kind
+///   [`io::ErrorKind::InvalidData`].
+/// - [`InputError::Eof`] if `reader` is already at end of input, so there is no line to read.
+/// - [`InputError::Parse`] if the line does not parse into `T`.
+///
+/// # Examples
+///
+/// ```
+/// use prompt_rust::{read_input_from, InputError};
+/// use std::io::{sink, Cursor};
+///
+/// let mut input = Cursor::new("7\n");
+/// let first: Result<u8, _> = read_input_from(&mut input, &mut sink(), None);
+/// assert_eq!(first.unwrap(), 7);
+///
+/// // Nothing is left, so the next read reports the end of input.
+/// let second: Result<u8, _> = read_input_from(&mut input, &mut sink(), None);
+/// assert!(matches!(second, Err(InputError::Eof)));
+/// ```
 pub fn read_input_from<R, W, T>(
     reader: &mut R,
     writer: &mut W,
@@ -56,6 +85,15 @@ where
 /// Reads one line from stdin and parses it, without a prompt.
 ///
 /// Stdout is flushed first, so text from `print!` shows up before the read.
+/// The line is handled as described for [`read_input_from`].
+///
+/// # Errors
+///
+/// - [`InputError::Io`] if flushing stdout or reading stdin fails.
+/// - [`InputError::Eof`] if stdin is at end of input.
+/// - [`InputError::Parse`] if the line does not parse into `T`.
+///
+/// # Examples
 ///
 /// ```no_run
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -94,8 +132,11 @@ fn read_line_parsed<R: BufRead + ?Sized, T: FromStr>(
     if reader.read_line(&mut line).map_err(InputError::Io)? == 0 {
         return Err(InputError::Eof);
     }
-    let line = line.strip_suffix('\n').unwrap_or(&line);
-    let line = line.strip_suffix('\r').unwrap_or(line);
+    // Same rule as `BufRead::lines`: a `\r` is only a line ending when a `\n` follows it.
+    let line = match line.strip_suffix('\n') {
+        Some(rest) => rest.strip_suffix('\r').unwrap_or(rest),
+        None => &line,
+    };
     line.parse()
         .or_else(|err| match line.trim() {
             trimmed if trimmed.len() < line.len() => trimmed.parse(),
@@ -381,5 +422,129 @@ mod tests {
         let mut reader = ErrorReader;
         let res: Result<String, _> = read(&mut reader);
         assert!(matches!(res, Err(InputError::Io(_))));
+    }
+
+    /// Line endings are removed exactly as `BufRead::lines` removes them
+    #[test]
+    fn test_line_endings_match_bufread_lines() {
+        let inputs = [
+            "abc\n",
+            "abc\r\n",
+            "abc",
+            "abc\r",
+            "abc\r\r\n",
+            "a\rb\n",
+            "\n",
+            "\r\n",
+            "\r",
+        ];
+        for input in inputs {
+            let expected = Cursor::new(input).lines().next().unwrap().unwrap();
+            let got: String = read(&mut Cursor::new(input)).unwrap();
+            assert_eq!(got, expected, "input {input:?}");
+        }
+    }
+
+    /// A `\r` with no `\n` after it is part of the line, not a line ending
+    #[test]
+    fn test_lone_carriage_return_is_kept() {
+        assert_eq!(read::<String>(&mut Cursor::new("abc\r")).unwrap(), "abc\r");
+        // A number still parses, because the retry trims the `\r` as whitespace.
+        assert_eq!(read::<i32>(&mut Cursor::new("42\r")).unwrap(), 42);
+    }
+
+    /// The second parse only happens after a failed first one, and only if trimming changes the line
+    #[test]
+    fn test_retry_parses_at_most_twice() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        #[derive(Debug)]
+        struct OnlyX;
+
+        impl FromStr for OnlyX {
+            type Err = ();
+
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                CALLS.fetch_add(1, Ordering::SeqCst);
+                if s == "x" {
+                    Ok(OnlyX)
+                } else {
+                    Err(())
+                }
+            }
+        }
+
+        // Returns whether the line parsed, and how many times `from_str` ran.
+        let parse = |input: &str| {
+            CALLS.store(0, Ordering::SeqCst);
+            let parsed = read::<OnlyX>(&mut Cursor::new(input)).is_ok();
+            (parsed, CALLS.load(Ordering::SeqCst))
+        };
+
+        assert_eq!(parse("x\n"), (true, 1)); // parsed as it is
+        assert_eq!(parse(" x \n"), (true, 2)); // failed, then parsed once trimmed
+        assert_eq!(parse("y\n"), (false, 1)); // failed, and there is nothing to trim
+        assert_eq!(parse(" y \n"), (false, 2)); // failed as it is and trimmed
+    }
+
+    /// When both attempts fail, the error is the one from the trimmed line
+    #[test]
+    fn test_retry_reports_error_from_trimmed_line() {
+        // Two spaces are too many characters for a `char`; trimmed, they are an empty string.
+        let Err(InputError::Parse(err)) = read::<char>(&mut Cursor::new("  \n")) else {
+            panic!("expected a parse error");
+        };
+        assert_eq!(err, "".parse::<char>().unwrap_err());
+        assert_ne!(err, "  ".parse::<char>().unwrap_err());
+    }
+
+    /// What the retry means for `char`: a single space is a char, padding around one is dropped
+    #[test]
+    fn test_retry_with_char() {
+        assert_eq!(read::<char>(&mut Cursor::new(" \n")).unwrap(), ' ');
+        assert_eq!(read::<char>(&mut Cursor::new(" a \n")).unwrap(), 'a');
+    }
+
+    /// The retry applies to every `FromStr` type, including one that rejects padding itself
+    #[test]
+    fn test_retry_applies_to_custom_types() {
+        #[derive(Debug, PartialEq)]
+        struct NoLeadingSpace(String);
+
+        impl FromStr for NoLeadingSpace {
+            type Err = &'static str;
+
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                if s.starts_with(' ') {
+                    Err("leading space")
+                } else {
+                    Ok(Self(s.to_owned()))
+                }
+            }
+        }
+
+        assert!(" x".parse::<NoLeadingSpace>().is_err());
+        let got: NoLeadingSpace = read(&mut Cursor::new(" x\n")).unwrap();
+        assert_eq!(got, NoLeadingSpace("x".into()));
+    }
+
+    /// Trimming is `str::trim`, so Unicode whitespace such as a no-break space is removed too
+    #[test]
+    fn test_retry_trims_unicode_whitespace() {
+        let mut reader = Cursor::new("\u{a0}42\u{2003}\n");
+        assert_eq!(read::<i32>(&mut reader).unwrap(), 42);
+    }
+
+    /// A line that is not valid UTF-8 is an I/O error, and the next line still reads
+    #[test]
+    fn test_invalid_utf8_is_io_error() {
+        let mut reader = Cursor::new(b"\xff\n42\n".to_vec());
+        match read::<String>(&mut reader) {
+            Err(InputError::Io(err)) => assert_eq!(err.kind(), ErrorKind::InvalidData),
+            other => panic!("expected an I/O error, got {other:?}"),
+        }
+        assert_eq!(read::<i32>(&mut reader).unwrap(), 42);
     }
 }
