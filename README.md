@@ -91,7 +91,20 @@ assert_eq!(output, b"Number: ");
 
 `InputError<E>` has three variants. `Io` means reading stdin or writing the prompt failed, and the underlying `io::Error` is available through `source()`. `Parse(E)` means the line didn't parse into the requested type, and the parse error is part of the message. `Eof` means input ended before a line was read.
 
-`InputError` implements `std::error::Error`, so `?` works with `Box<dyn Error>` and anyhow.
+`InputError` implements `std::error::Error`, so `?` works with `Box<dyn Error>` and anyhow. It also converts into `std::io::Error`, so `?` works in functions that return `io::Result`:
+
+```rust,no_run
+use prompt_rust::input;
+use std::io;
+
+fn main() -> io::Result<()> {
+    let n: u32 = input!("Number: ")?;
+    println!("{n}");
+    Ok(())
+}
+```
+
+In that conversion `Io` passes its error through, `Parse` becomes an `InvalidData` error that holds the parse error, and `Eof` becomes `UnexpectedEof`.
 
 ## Upgrading from 0.1
 
