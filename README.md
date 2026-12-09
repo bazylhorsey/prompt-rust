@@ -128,6 +128,8 @@ Earlier discussions, oldest first:
 - [libs-team#207](https://github.com/rust-lang/libs-team/issues/207) (2023): a `Stdin::parse_line` proposal that parses straight from stdin's buffer.
 - [rust-lang/rust#117852](https://github.com/rust-lang/rust/issues/117852) (2023): the std feature request this crate grew out of.
 - [libs-team#460](https://github.com/rust-lang/libs-team/issues/460) (2024): a `Stdin::next_line` proposal, closed in 2025 after the libs-api team said the proposed `inputln!` macro would likely cover it.
+- [libs-team#970](https://github.com/rust-lang/libs-team/issues/970) (2026): my API change proposal to add an input parsing function to the standard library, nominated for the libs team to discuss.
+
 ## License
 
 MIT
